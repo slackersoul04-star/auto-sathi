@@ -1,21 +1,38 @@
 package com.autosarathi.driver
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.work.Data
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import com.google.android.material.switchmaterial.SwitchMaterial
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
+
+    private lateinit var udharoContainer: LinearLayout
 
     private fun getRequiredPermissions(): Array<String> {
         val list = mutableListOf(
@@ -28,6 +45,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             list.add(Manifest.permission.READ_MEDIA_AUDIO)
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
@@ -39,10 +57,13 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
 
+        val scrollView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#121212"))
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 64, 48, 48)
-            setBackgroundColor(Color.parseColor("#121212"))
+            setPadding(44, 56, 44, 56)
         }
 
         val title = TextView(this).apply {
@@ -50,22 +71,23 @@ class MainActivity : AppCompatActivity() {
             textSize = 28f
             setTextColor(Color.parseColor("#FFC107"))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 36)
+            setPadding(0, 0, 0, 32)
+        }
+
+        // 1. Driving Mode
+        val drivingSwitch = SwitchMaterial(this).apply {
+            text = "Driving Mode (Auto-Answer + Speaker)"
+            textSize = 17f
+            setTextColor(Color.WHITE)
+            isChecked = prefs.getBoolean("driving_mode", false)
+            setPadding(24, 24, 24, 24)
+            setBackgroundColor(Color.parseColor("#1E1E1E"))
         }
 
         val statusText = TextView(this).apply {
-            textSize = 15f
+            textSize = 14f
             setTextColor(Color.LTGRAY)
-            setPadding(0, 12, 0, 32)
-        }
-
-        val drivingSwitch = SwitchMaterial(this).apply {
-            text = "Driving Mode (Auto-Answer + Speaker)"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            isChecked = prefs.getBoolean("driving_mode", false)
-            setPadding(24, 28, 24, 28)
-            setBackgroundColor(Color.parseColor("#1E1E1E"))
+            setPadding(0, 10, 0, 28)
         }
 
         fun updateStatus(enabled: Boolean) {
@@ -83,12 +105,13 @@ class MainActivity : AppCompatActivity() {
             if (isChecked) requestAllPermissions()
         }
 
+        // 2. Folk & Devotional Music
         val musicSwitch = SwitchMaterial(this).apply {
             text = "Auto-Play Folk & Bhajan on Bluetooth"
-            textSize = 18f
+            textSize = 17f
             setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean("auto_bluetooth_music", true)
-            setPadding(24, 28, 24, 28)
+            setPadding(24, 24, 24, 24)
             setBackgroundColor(Color.parseColor("#1E1E1E"))
         }
 
@@ -99,7 +122,7 @@ class MainActivity : AppCompatActivity() {
         val songCountText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.parseColor("#A5D6A7"))
-            setPadding(0, 12, 0, 16)
+            setPadding(0, 10, 0, 12)
         }
 
         val playPauseBtn = Button(this).apply {
@@ -130,6 +153,29 @@ class MainActivity : AppCompatActivity() {
             playPauseBtn.text = "Pause Music"
         }
 
+        // 3. Pay Later (Udharo) Ledger
+        val udharoHeader = TextView(this).apply {
+            text = "PAY LATER (UDHARO) LEDGER"
+            textSize = 18f
+            setTextColor(Color.parseColor("#FFC107"))
+            setPadding(0, 44, 0, 14)
+        }
+
+        val addUdharoBtn = Button(this).apply {
+            text = "+ Add Pay Later Passenger (24h Reminder)"
+            setBackgroundColor(Color.parseColor("#FF7043"))
+            setTextColor(Color.WHITE)
+        }
+
+        udharoContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 16, 0, 0)
+        }
+
+        addUdharoBtn.setOnClickListener {
+            showAddUdharoDialog()
+        }
+
         root.addView(title)
         root.addView(drivingSwitch)
         root.addView(statusText)
@@ -137,10 +183,155 @@ class MainActivity : AppCompatActivity() {
         root.addView(songCountText)
         root.addView(playPauseBtn)
         root.addView(nextBtn)
-        setContentView(root)
+        root.addView(udharoHeader)
+        root.addView(addUdharoBtn)
+        root.addView(udharoContainer)
+
+        scrollView.addView(root)
+        setContentView(scrollView)
 
         requestAllPermissions()
         refreshSongs()
+        renderUdharoList()
+    }
+
+    private fun showAddUdharoDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+
+        val nameInput = EditText(this).apply {
+            hint = "Passenger Name (e.g., Ramesh)"
+        }
+        val amountInput = EditText(this).apply {
+            hint = "Amount in Rs. (e.g., 150)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+
+        layout.addView(nameInput)
+        layout.addView(amountInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Save Pay Later (Udharo)")
+            .setView(layout)
+            .setPositiveButton("Save & Remind in 24h") { _, _ ->
+                val name = nameInput.text.toString().trim()
+                val amount = amountInput.text.toString().trim()
+                if (name.isNotEmpty() && amount.isNotEmpty()) {
+                    saveUdharoEntry(name, amount)
+                } else {
+                    Toast.makeText(this, "Enter both name and amount", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun saveUdharoEntry(name: String, amount: String) {
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val array = JSONArray(prefs.getString("udharo_list", "[]"))
+        val id = UUID.randomUUID().toString()
+        val timeStr = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date())
+
+        val obj = JSONObject().apply {
+            put("id", id)
+            put("name", name)
+            put("amount", amount)
+            put("time", timeStr)
+            put("paid", false)
+        }
+        array.put(obj)
+        prefs.edit().putString("udharo_list", array.toString()).apply()
+
+        // Schedule 24-hour reminder
+        val data = Data.Builder()
+            .putString("entry_id", id)
+            .putString("name", name)
+            .putString("amount", amount)
+            .build()
+
+        val reminderWork = OneTimeWorkRequestBuilder<UdharoReminderWorker>()
+            .setInitialDelay(24, TimeUnit.HOURS)
+            .setInputData(data)
+            .build()
+
+        WorkManager.getInstance(this).enqueue(reminderWork)
+        Toast.makeText(this, "Saved! Reminder set for 24 hours.", Toast.LENGTH_SHORT).show()
+        renderUdharoList()
+    }
+
+    private fun renderUdharoList() {
+        udharoContainer.removeAllViews()
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val array = JSONArray(prefs.getString("udharo_list", "[]"))
+        var unpaidCount = 0
+
+        for (i in array.length() - 1 downTo 0) {
+            val obj = array.getJSONObject(i)
+            if (obj.optBoolean("paid", false)) continue
+            unpaidCount++
+
+            val entryId = obj.optString("id")
+            val name = obj.optString("name")
+            val amount = obj.optString("amount")
+            val time = obj.optString("time")
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setBackgroundColor(Color.parseColor("#1E1E1E"))
+                setPadding(24, 20, 24, 20)
+                val params = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                params.setMargins(0, 0, 0, 14)
+                layoutParams = params
+            }
+
+            val info = TextView(this).apply {
+                text = "$name — Rs. $amount\nSaved: $time"
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val paidBtn = Button(this).apply {
+                text = "Paid ✅"
+                setBackgroundColor(Color.parseColor("#4CAF50"))
+                setTextColor(Color.WHITE)
+                setOnClickListener {
+                    markUdharoPaid(entryId)
+                }
+            }
+
+            card.addView(info)
+            card.addView(paidBtn)
+            udharoContainer.addView(card)
+        }
+
+        if (unpaidCount == 0) {
+            val empty = TextView(this).apply {
+                text = "No pending Pay Later entries."
+                setTextColor(Color.GRAY)
+                textSize = 14f
+            }
+            udharoContainer.addView(empty)
+        }
+    }
+
+    private fun markUdharoPaid(entryId: String) {
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val array = JSONArray(prefs.getString("udharo_list", "[]"))
+        for (i in 0 until array.length()) {
+            val obj = array.getJSONObject(i)
+            if (obj.optString("id") == entryId) {
+                obj.put("paid", true)
+                break
+            }
+        }
+        prefs.edit().putString("udharo_list", array.toString()).apply()
+        renderUdharoList()
     }
 
     private fun requestAllPermissions() {
