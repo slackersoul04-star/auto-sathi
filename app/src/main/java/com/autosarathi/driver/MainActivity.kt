@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -41,6 +42,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var udharoContainer: LinearLayout
     private lateinit var morningStatusText: TextView
+    private lateinit var liveTripStatusText: TextView
+    private var lastPassengerLat: Double? = null
+    private var lastPassengerLng: Double? = null
 
     private fun getRequiredPermissions(): Array<String> {
         val list = mutableListOf(
@@ -81,10 +85,94 @@ class MainActivity : AppCompatActivity() {
             textSize = 28f
             setTextColor(Color.parseColor("#FFC107"))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 32)
+            setPadding(0, 0, 0, 28)
+        }
+
+        // 0. Live Mutual GPS + 5-Min Passenger Alert
+        val liveHeader = TextView(this).apply {
+            text = "LIVE PASSENGER TRACKING & 5-MIN ALERT"
+            textSize = 18f
+            setTextColor(Color.parseColor("#FFC107"))
+            setPadding(0, 0, 0, 10)
+        }
+
+        liveTripStatusText = TextView(this).apply {
+            text = "No active passenger trip."
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(24, 20, 24, 20)
+            setBackgroundColor(Color.parseColor("#1E1E1E"))
+        }
+
+        val startTripBtn = Button(this).apply {
+            text = "Start Trip & Send Link (5-Min Audio + Map)"
+            setBackgroundColor(Color.parseColor("#4CAF50"))
+            setTextColor(Color.WHITE)
+        }
+
+        val viewPassengerMapBtn = Button(this).apply {
+            text = "Open Passenger Live Location on Map"
+            setBackgroundColor(Color.parseColor("#29B6F6"))
+            setTextColor(Color.BLACK)
+        }
+
+        val stopTripBtn = Button(this).apply {
+            text = "End Live Trip"
+            setBackgroundColor(Color.parseColor("#2C2C2C"))
+            setTextColor(Color.WHITE)
+        }
+
+        startTripBtn.setOnClickListener {
+            val tripCode = (1000..9999).random().toString()
+            lastPassengerLat = null
+            lastPassengerLng = null
+            LiveTripManager.startTrip(this, tripCode) { pLat, pLng, isReady ->
+                lastPassengerLat = pLat
+                lastPassengerLng = pLng
+                val readyBadge = if (isReady) "PASSENGER IS READY OUTSIDE ✅" else "Waiting for passenger..."
+                val gpsBadge = if (pLat != null && pLng != null) {
+                    "Passenger GPS: %.5f, %.5f".format(pLat, pLng)
+                } else {
+                    "Passenger hasn't opened link yet"
+                }
+                liveTripStatusText.text = "Trip #$tripCode LIVE\n$readyBadge\n$gpsBadge"
+            }
+
+            liveTripStatusText.text = "Trip #$tripCode LIVE\nStreaming your GPS to passenger..."
+            val link = "https://slackersoul04-star.github.io" + "/auto-sathi/?trip=$tripCode"
+            val msg = "Auto Sathi: I am coming to pick you up! Track my live auto & get 5-min arrival reminders here: $link"
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, msg)
+            }
+            startActivity(Intent.createChooser(shareIntent, "Send Tracking Link to Passenger"))
+        }
+
+        viewPassengerMapBtn.setOnClickListener {
+            val lat = lastPassengerLat
+            val lng = lastPassengerLng
+            if (lat != null && lng != null) {
+                val uri = Uri.parse("geo:$lat,$lng?q=$lat,$lng(Passenger)")
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+            } else {
+                Toast.makeText(this, "Passenger GPS not received yet. Ask them to tap Enable GPS on the link.", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        stopTripBtn.setOnClickListener {
+            LiveTripManager.stopTrip(this)
+            liveTripStatusText.text = "No active passenger trip."
+            Toast.makeText(this, "Live trip ended.", Toast.LENGTH_SHORT).show()
         }
 
         // 1. Driving Mode
+        val drivingHeader = TextView(this).apply {
+            text = "HANDS-FREE CALLS & MUSIC"
+            textSize = 18f
+            setTextColor(Color.parseColor("#FFC107"))
+            setPadding(0, 40, 0, 10)
+        }
+
         val drivingSwitch = SwitchMaterial(this).apply {
             text = "Driving Mode (Auto-Answer + Speaker)"
             textSize = 17f
@@ -97,7 +185,7 @@ class MainActivity : AppCompatActivity() {
         val statusText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.LTGRAY)
-            setPadding(0, 10, 0, 28)
+            setPadding(0, 10, 0, 24)
         }
 
         fun updateStatus(enabled: Boolean) {
@@ -168,7 +256,7 @@ class MainActivity : AppCompatActivity() {
             text = "MORNING FIRST TRIP & STATUS"
             textSize = 18f
             setTextColor(Color.parseColor("#FFC107"))
-            setPadding(0, 44, 0, 10)
+            setPadding(0, 40, 0, 10)
         }
 
         morningStatusText = TextView(this).apply {
@@ -203,7 +291,7 @@ class MainActivity : AppCompatActivity() {
             text = "PAY LATER (UDHARO) LEDGER"
             textSize = 18f
             setTextColor(Color.parseColor("#FFC107"))
-            setPadding(0, 44, 0, 14)
+            setPadding(0, 40, 0, 14)
         }
 
         val addUdharoBtn = Button(this).apply {
@@ -222,6 +310,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(title)
+        root.addView(liveHeader)
+        root.addView(liveTripStatusText)
+        root.addView(startTripBtn)
+        root.addView(viewPassengerMapBtn)
+        root.addView(stopTripBtn)
+        root.addView(drivingHeader)
         root.addView(drivingSwitch)
         root.addView(statusText)
         root.addView(musicSwitch)
@@ -275,7 +369,6 @@ class MainActivity : AppCompatActivity() {
                         .putString("morning_trip_route", route)
                         .apply()
 
-                    // Schedule voice alarm 20 minutes before trip
                     val alarmCal = (cal.clone() as Calendar).apply {
                         add(Calendar.MINUTE, -20)
                         if (before(Calendar.getInstance())) {
@@ -315,7 +408,7 @@ class MainActivity : AppCompatActivity() {
             ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
 
         val mapLink = if (loc != null) {
-            "https://openstreetmap.org{loc.latitude}&mlon=${loc.longitude}#map=17/${loc.latitude}/${loc.longitude}"
+            "https://www.openstreetmap.org" + "/?mlat=${loc.latitude}&mlon=${loc.longitude}#map=17/${loc.latitude}/${loc.longitude}"
         } else {
             "GPS starting up..."
         }
@@ -432,46 +525,4 @@ class MainActivity : AppCompatActivity() {
                 text = "Paid ✅"
                 setBackgroundColor(Color.parseColor("#4CAF50"))
                 setTextColor(Color.WHITE)
-                setOnClickListener {
-                    markUdharoPaid(entryId)
-                }
-            }
-
-            card.addView(info)
-            card.addView(paidBtn)
-            udharoContainer.addView(card)
-        }
-
-        if (unpaidCount == 0) {
-            val empty = TextView(this).apply {
-                text = "No pending Pay Later entries."
-                setTextColor(Color.GRAY)
-                textSize = 14f
-            }
-            udharoContainer.addView(empty)
-        }
-    }
-
-    private fun markUdharoPaid(entryId: String) {
-        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
-        val array = JSONArray(prefs.getString("udharo_list", "[]"))
-        for (i in 0 until array.length()) {
-            val obj = array.getJSONObject(i)
-            if (obj.optString("id") == entryId) {
-                obj.put("paid", true)
-                break
-            }
-        }
-        prefs.edit().putString("udharo_list", array.toString()).apply()
-        renderUdharoList()
-    }
-
-    private fun requestAllPermissions() {
-        val missing = getRequiredPermissions().filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
-        }
-    }
-}
+      
