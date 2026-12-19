@@ -1,10 +1,16 @@
 package com.autosarathi.driver
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.AlertDialog
+import android.app.PendingIntent
+import android.app.TimePickerDialog
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -25,6 +31,7 @@ import com.google.android.material.switchmaterial.SwitchMaterial
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -33,12 +40,15 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     private lateinit var udharoContainer: LinearLayout
+    private lateinit var morningStatusText: TextView
 
     private fun getRequiredPermissions(): Array<String> {
         val list = mutableListOf(
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.ANSWER_PHONE_CALLS,
-            Manifest.permission.MODIFY_AUDIO_SETTINGS
+            Manifest.permission.MODIFY_AUDIO_SETTINGS,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             list.add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -153,7 +163,42 @@ class MainActivity : AppCompatActivity() {
             playPauseBtn.text = "Pause Music"
         }
 
-        // 3. Pay Later (Udharo) Ledger
+        // 3. Morning First Trip & Live Status
+        val morningHeader = TextView(this).apply {
+            text = "MORNING FIRST TRIP & STATUS"
+            textSize = 18f
+            setTextColor(Color.parseColor("#FFC107"))
+            setPadding(0, 44, 0, 10)
+        }
+
+        morningStatusText = TextView(this).apply {
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setPadding(24, 20, 24, 20)
+            setBackgroundColor(Color.parseColor("#1E1E1E"))
+        }
+
+        val setMorningBtn = Button(this).apply {
+            text = "Set Morning First Trip Time"
+            setBackgroundColor(Color.parseColor("#29B6F6"))
+            setTextColor(Color.BLACK)
+        }
+
+        val shareStatusBtn = Button(this).apply {
+            text = "Share Current Moving Location"
+            setBackgroundColor(Color.parseColor("#2C2C2C"))
+            setTextColor(Color.WHITE)
+        }
+
+        setMorningBtn.setOnClickListener {
+            showMorningTripDialog()
+        }
+
+        shareStatusBtn.setOnClickListener {
+            shareCurrentLocationStatus()
+        }
+
+        // 4. Pay Later (Udharo) Ledger
         val udharoHeader = TextView(this).apply {
             text = "PAY LATER (UDHARO) LEDGER"
             textSize = 18f
@@ -183,6 +228,10 @@ class MainActivity : AppCompatActivity() {
         root.addView(songCountText)
         root.addView(playPauseBtn)
         root.addView(nextBtn)
+        root.addView(morningHeader)
+        root.addView(morningStatusText)
+        root.addView(setMorningBtn)
+        root.addView(shareStatusBtn)
         root.addView(udharoHeader)
         root.addView(addUdharoBtn)
         root.addView(udharoContainer)
@@ -192,7 +241,91 @@ class MainActivity : AppCompatActivity() {
 
         requestAllPermissions()
         refreshSongs()
+        updateMorningStatusDisplay()
         renderUdharoList()
+    }
+
+    private fun updateMorningStatusDisplay() {
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val time = prefs.getString("morning_trip_time", "Not set")
+        val route = prefs.getString("morning_trip_route", "No route set")
+        morningStatusText.text = "First Trip: $time\nRoute: $route\n(Auto voice alarm rings 20 mins early)"
+    }
+
+    private fun showMorningTripDialog() {
+        val routeInput = EditText(this).apply {
+            hint = "Morning Route / First Stop (e.g., Mahendranagar Buspark)"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Morning First Trip")
+            .setView(routeInput)
+            .setPositiveButton("Pick Exact Time") { _, _ ->
+                val route = routeInput.text.toString().trim().ifEmpty { "First Morning Pickup" }
+                TimePickerDialog(this, { _, hourOfDay, minute ->
+                    val cal = Calendar.getInstance().apply {
+                        set(Calendar.HOUR_OF_DAY, hourOfDay)
+                        set(Calendar.MINUTE, minute)
+                        set(Calendar.SECOND, 0)
+                    }
+                    val formattedTime = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(cal.time)
+                    val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+                    prefs.edit()
+                        .putString("morning_trip_time", formattedTime)
+                        .putString("morning_trip_route", route)
+                        .apply()
+
+                    // Schedule voice alarm 20 minutes before trip
+                    val alarmCal = (cal.clone() as Calendar).apply {
+                        add(Calendar.MINUTE, -20)
+                        if (before(Calendar.getInstance())) {
+                            add(Calendar.DAY_OF_YEAR, 1)
+                        }
+                    }
+
+                    val intent = Intent(this, MorningAlarmReceiver::class.java).apply {
+                        putExtra("route", route)
+                        putExtra("trip_time", formattedTime)
+                    }
+                    val pendingIntent = PendingIntent.getBroadcast(
+                        this, 777, intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        alarmCal.timeInMillis,
+                        pendingIntent
+                    )
+
+                    updateMorningStatusDisplay()
+                    Toast.makeText(this, "Morning alarm set 20 mins before $formattedTime", Toast.LENGTH_LONG).show()
+                }, 6, 30, false).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun shareCurrentLocationStatus() {
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val route = prefs.getString("morning_trip_route", "your pickup point")
+        val locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val loc = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+
+        val mapLink = if (loc != null) {
+            "https://openstreetmap.org{loc.latitude}&mlon=${loc.longitude}#map=17/${loc.latitude}/${loc.longitude}"
+        } else {
+            "GPS starting up..."
+        }
+
+        val message = "Auto Sathi Update: I am on time and moving toward $route. Live location: $mapLink"
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, message)
+        }
+        startActivity(Intent.createChooser(shareIntent, "Share Auto Location"))
     }
 
     private fun showAddUdharoDialog() {
@@ -244,7 +377,6 @@ class MainActivity : AppCompatActivity() {
         array.put(obj)
         prefs.edit().putString("udharo_list", array.toString()).apply()
 
-        // Schedule 24-hour reminder
         val data = Data.Builder()
             .putString("entry_id", id)
             .putString("name", name)
