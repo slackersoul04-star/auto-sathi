@@ -568,7 +568,7 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
         }
     }
-    object LiveTripManager {
+        object LiveTripManager {
     private const val SUPABASE_URL = "https://bdsclttylcwwwkngqtnm.supabase.co"
     private const val SUPABASE_KEY = "sb_publishable_BDbFBAYljPLmgfGE8wTOdQ_dkA3jVsE"
     private val client = okhttp3.OkHttpClient()
@@ -580,6 +580,7 @@ class MainActivity : AppCompatActivity() {
     private val pollHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var pollRunnable: Runnable? = null
 
+    @SuppressLint("MissingPermission")
     fun startTrip(
         context: Context,
         tripId: String,
@@ -596,14 +597,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
-            @SuppressLint("MissingPermission")
             locationManager.requestLocationUpdates(
                 android.location.LocationManager.GPS_PROVIDER,
                 4000L,
                 5f,
                 locationListener!!
             )
-            @SuppressLint("MissingPermission")
             val lastKnown = locationManager.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
                 ?: locationManager.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
             if (lastKnown != null) {
@@ -642,10 +641,8 @@ class MainActivity : AppCompatActivity() {
                     put("driver_lat", lat)
                     put("driver_lng", lng)
                 }
-                val body = okhttp3.RequestBody.create(
-                    okhttp3.MediaType.parse("application/json"),
-                    json.toString()
-                )
+                val mediaType = okhttp3.MediaType.Companion.run { "application/json".toMediaType() }
+                val body = okhttp3.RequestBody.Companion.run { json.toString().toRequestBody(mediaType) }
                 val request = okhttp3.Request.Builder()
                     .url("$SUPABASE_URL/rest/v1/live_trips?on_conflict=trip_id")
                     .addHeader("apikey", SUPABASE_KEY)
@@ -691,6 +688,4 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-}
-
 }
