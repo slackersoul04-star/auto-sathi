@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto Sathi - Live Auto Tracker</title>
+  <link rel="stylesheet" href="https://unpkg.com" />
+  <script src="https://unpkg.com"></script>
+  <script src="https://jsdelivr.net"></script>
+  <style>
+    body { margin: 0; font-family: sans-serif; background: #121212; color: #fff; }
+    #header { padding: 14px; background: #1E1E1E; text-align: center; border-bottom: 2px solid #FFC107; }
+    #header h2 { margin: 0; color: #FFC107; font-size: 20px; }
+    #status { font-size: 14px; color: #A5D6A7; margin-top: 6px; }
+    #map { height: 62vh; width: 100%; }
+    #controls { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+    button { padding: 14px; font-size: 16px; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; }
+    #audioBtn { background: #FFC107; color: #000; }
+    #readyBtn { background: #4CAF50; color: #fff; }
+  </style>
+</head>
+<body>
+  <div id="header">
+    <h2>AUTO SATHI — LIVE TRACKING</h2>
+    <div id="status">Connecting to your auto...</div>
+  </div>
+  <div id="map"></div>
+  <div id="controls">
+    <button id="audioBtn">Enable 5-Min Voice Alert & Share My GPS</button>
+    <button id="readyBtn">I Am Ready Outside ✅</button>
+  </div>
+
+  <script>
+    const SUPABASE_URL = "https://bdsclttylcwwwkngqtnm.supabase.co";
+    const SUPABASE_ANON_KEY = "sb_publishable_BDbFBAYljPLmgfGE8wTOdQ_dkA3jVsE";
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    const params = new URLSearchParams(window.location.search);
+    const tripId = params.get("trip") || "DEMO";
+    const statusEl = document.getElementById("status");
+
+    const map = L.map("map").setView([28.9635, 80.1774], 15);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "OpenStreetMap"
+    }).addTo(map);
+
+    let driverMarker = null;
+    let passengerMarker = null;
+    let reminderInterval = null;
+    let isReady = false;
+
+    function speakAlert(text) {
+      if ("speechSynthesis" in window) {
+        const msg = new SpeechSynthesisUtterance(text);
+        msg.rate = 0.95;
+        window.speechSynthesis.speak(msg);
+      }
+    }
+
+    function startFiveMinuteAudioReminder() {
+      speakAlert("Auto Sathi connected. Your auto is on the way. You will get an audio reminder every 5 minutes.");
+      if (reminderInterval) clearInterval(reminderInterval);
+      reminderInterval = setInterval(() => {
+        if (!isReady) {
+          speakAlert("Auto Sathi reminder! Your auto is arriving soon. Please come outside on time.");
+        }
+      }, 5 * 60 * 1000);
+    }
+
+    function startSharingPassengerGPS() {
+      if (!navigator.geolocation) return;
+      navigator.geolocation.watchPosition(async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        if (!passengerMarker) {
+          passengerMarker = L.marker([lat, lng]).addTo(map).bindPopup("You (Passenger)").openPopup();
+        } else {
+          passengerMarker.setLatLng([lat, lng]);
+        }
+        await sb.from("live_trips").upsert({
+          trip_id: tripId,
+          passenger_lat: lat,
+          passenger_lng: lng,
+          updated_at: new Date().toISOString()
+        });
+      }, null, { enableHighAccuracy: true });
+    }
+
+    function updateDriverOnMap(row) {
+      if (row && row.driver_lat && row.driver_lng) {
+        if (!driverMarker) {
+          driverMarker = L.marker([row.driver_lat, row.driver_lng]).addTo(map).bindPopup("Auto Driver (Live)").openPopup();
+          map.setView([row.driver_lat, row.driver_lng], 16);
+        } else {
+          driverMarker.setLatLng([row.driver_lat, row.driver_lng]);
+        }
+        statusEl.textContent = "Auto is moving! Live GPS active (Trip: " + tripId + ")";
+      }
+    }
+
+    async function initTrip() {
+      const { data } = await sb.from("live_trips").select("*").eq("trip_id", tripId).single();
+      if (data) updateDriverOnMap(data);
+
+      sb.channel("trip-" + tripId)
+        .on("postgres_changes", {
+          event: "*",
+          schema: "public",
+          table: "live_trips",
+          filter: "trip_id=eq." + tripId
+        }, (payload) => {
+          updateDriverOnMap(payload.new);
+        })
+        .subscribe();
+    }
+
+    document.getElementById("audioBtn").onclick = () => {
+      startFiveMinuteAudioReminder();
+      startSharingPassengerGPS();
+      document.getElementById("audioBtn").textContent = "5-Min Audio Alert & Live GPS Active";
+    };
+
+    document.getElementById("readyBtn").onclick = async () => {
+      isReady = true;
+      if (reminderInterval) clearInterval(reminderInterval);
+      await sb.from("live_trips").upsert({
+        trip_id: tripId,
+        passenger_ready: true,
+        updated_at: new Date().toISOString()
+      });
+      statusEl.textContent = "Driver notified that you are ready outside!";
+      speakAlert("Thank you. Driver has been notified that you are outside.");
+    };
+
+    initTrip();
+  </script>
+</body>
+</html>
