@@ -526,3 +526,46 @@ class MainActivity : AppCompatActivity() {
                 setBackgroundColor(Color.parseColor("#4CAF50"))
                 setTextColor(Color.WHITE)
       
+                setOnClickListener {
+                    markUdharoPaid(entryId)
+                }
+            }
+
+            card.addView(info)
+            card.addView(paidBtn)
+            udharoContainer.addView(card)
+        }
+
+        if (unpaidCount == 0) {
+            val empty = TextView(this).apply {
+                text = "No pending Pay Later entries."
+                setTextColor(Color.GRAY)
+                textSize = 14f
+            }
+            udharoContainer.addView(empty)
+        }
+    }
+
+    private fun markUdharoPaid(entryId: String) {
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val array = JSONArray(prefs.getString("udharo_list", "[]"))
+        for (i in 0 until array.length()) {
+            val obj = array.getJSONObject(i)
+            if (obj.optString("id") == entryId) {
+                obj.put("paid", true)
+                break
+            }
+        }
+        prefs.edit().putString("udharo_list", array.toString()).apply()
+        renderUdharoList()
+    }
+
+    private fun requestAllPermissions() {
+        val missing = getRequiredPermissions().filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
+        }
+    }
+}
