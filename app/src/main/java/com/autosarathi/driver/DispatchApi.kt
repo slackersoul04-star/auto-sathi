@@ -9,7 +9,7 @@ import org.json.JSONObject
 import kotlin.concurrent.thread
 
 object DispatchApi {
-    private const val SUPABASE_URL = "https://supabase.co"
+    private const val SUPABASE_URL = "https://bdsclttylcwwwkngqtnm.supabase.co"
     private const val SUPABASE_KEY = "sb_publishable_BDbFBAYljPLmgfGE8wTOdQ_dkA3jVsE"
     private val client = OkHttpClient()
     private val JSON_MEDIA = "application/json".toMediaType()
