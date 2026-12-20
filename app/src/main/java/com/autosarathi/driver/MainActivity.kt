@@ -2,20 +2,23 @@ package com.autosarathi.driver
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlarmManager
 import android.app.AlertDialog
-import android.app.PendingIntent
-import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.location.LocationListener
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -25,43 +28,45 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.work.Data
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import com.google.android.material.switchmaterial.SwitchMaterial
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
 import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var udharoContainer: LinearLayout
-    private lateinit var morningStatusText: TextView
-    private lateinit var liveTripStatusText: TextView
-    private var lastPassengerLat: Double? = null
-    private var lastPassengerLng: Double? = null
+    private lateinit var onlineStatusText: TextView
+    private lateinit var earningsText: TextView
+    private lateinit var queueHeader: TextView
+    private lateinit var requestsContainer: LinearLayout
+
+    private lateinit var activeRideCard: LinearLayout
+    private lateinit var activeRideDetailsText: TextView
+    private lateinit var navigateBtn: Button
+    private lateinit var verifyPinBtn: Button
+    private lateinit var completeRideBtn: Button
+
+    private var tts: TextToSpeech? = null
+    private var lastAnnouncedRideId: String? = null
+    private var activeRide: JSONObject? = null
+    private var activeRideStage: String = "none" // "accepted" or "ongoing"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pollRunnable: Runnable? = null
+    private var gpsListener: LocationListener? = null
 
     private fun getRequiredPermissions(): Array<String> {
         val list = mutableListOf(
-            Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.ANSWER_PHONE_CALLS,
-            Manifest.permission.MODIFY_AUDIO_SETTINGS,
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            list.add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            list.add(Manifest.permission.READ_MEDIA_AUDIO)
             list.add(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         return list.toTypedArray()
     }
@@ -69,624 +74,442 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale("ne", "NP")
+            }
+        }
+
         val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
 
         val scrollView = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#121212"))
+            setBackgroundColor(Color.parseColor("#0F172A"))
         }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(44, 56, 44, 56)
+            setPadding(40, 48, 40, 48)
         }
 
+        // Top Header
         val title = TextView(this).apply {
-            text = "AUTO SATHI"
-            textSize = 28f
-            setTextColor(Color.parseColor("#FFC107"))
+            text = "🛺 AUTO SATHI DRIVER"
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FACC15"))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 28)
         }
 
-        // 0. Live Mutual GPS + 5-Min Passenger Alert
-        val liveHeader = TextView(this).apply {
-            text = "LIVE PASSENGER TRACKING & 5-MIN ALERT"
+        val subtitle = TextView(this).apply {
+            text = "Bhimdatta Municipality • Brahmadev • Gaddachauki"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+            setPadding(0, 4, 0, 24)
+        }
+
+        // Online / Offline Toggle Card
+        val onlineSwitch = SwitchMaterial(this).apply {
+            text = "GO ONLINE (Accept Rides)"
             textSize = 18f
-            setTextColor(Color.parseColor("#FFC107"))
-            setPadding(0, 0, 0, 10)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            isChecked = prefs.getBoolean("driver_online", false)
+            setPadding(28, 28, 28, 28)
+            setBackgroundColor(Color.parseColor("#065F46"))
         }
 
-        liveTripStatusText = TextView(this).apply {
-            text = "No active passenger trip."
+        onlineStatusText = TextView(this).apply {
             textSize = 14f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setPadding(28, 20, 28, 20)
+            setBackgroundColor(Color.parseColor("#1E293B"))
+        }
+
+        // Earnings & Quick Controls Bar
+        earningsText = TextView(this).apply {
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#34D399"))
+            setPadding(28, 20, 28, 20)
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            val params = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            params.setMargins(0, 12, 0, 12)
+            layoutParams = params
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            weightSum = 2f
+        }
+
+        val profileBtn = Button(this).apply {
+            text = "👤 Driver & Auto"
+            setBackgroundColor(Color.parseColor("#334155"))
             setTextColor(Color.WHITE)
-            setPadding(24, 20, 24, 20)
-            setBackgroundColor(Color.parseColor("#1E1E1E"))
-        }
-
-        val startTripBtn = Button(this).apply {
-            text = "Start Trip & Send Link (5-Min Audio + Map)"
-            setBackgroundColor(Color.parseColor("#4CAF50"))
-            setTextColor(Color.WHITE)
-        }
-
-        val viewPassengerMapBtn = Button(this).apply {
-            text = "Open Passenger Live Location on Map"
-            setBackgroundColor(Color.parseColor("#29B6F6"))
-            setTextColor(Color.BLACK)
-        }
-
-        val stopTripBtn = Button(this).apply {
-            text = "End Live Trip"
-            setBackgroundColor(Color.parseColor("#2C2C2C"))
-            setTextColor(Color.WHITE)
-        }
-
-        startTripBtn.setOnClickListener {
-            val tripCode = (1000..9999).random().toString()
-            lastPassengerLat = null
-            lastPassengerLng = null
-            LiveTripManager.startTrip(this, tripCode) { pLat, pLng, isReady ->
-                lastPassengerLat = pLat
-                lastPassengerLng = pLng
-                val readyBadge = if (isReady) "PASSENGER IS READY OUTSIDE ✅" else "Waiting for passenger..."
-                val gpsBadge = if (pLat != null && pLng != null) {
-                    "Passenger GPS: %.5f, %.5f".format(pLat, pLng)
-                } else {
-                    "Passenger hasn't opened link yet"
-                }
-                liveTripStatusText.text = "Trip #$tripCode LIVE\n$readyBadge\n$gpsBadge"
-            }
-
-            liveTripStatusText.text = "Trip #$tripCode LIVE\nStreaming your GPS to passenger..."
-            val link = "https://slackersoul04-star.github.io" + "/auto-sathi/?trip=$tripCode"
-            val msg = "Auto Sathi: I am coming to pick you up! Track my live auto & get 5-min arrival reminders here: $link"
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, msg)
-            }
-            startActivity(Intent.createChooser(shareIntent, "Send Tracking Link to Passenger"))
-        }
-
-        viewPassengerMapBtn.setOnClickListener {
-            val lat = lastPassengerLat
-            val lng = lastPassengerLng
-            if (lat != null && lng != null) {
-                val uri = Uri.parse("geo:$lat,$lng?q=$lat,$lng(Passenger)")
-                startActivity(Intent(Intent.ACTION_VIEW, uri))
-            } else {
-                Toast.makeText(this, "Passenger GPS not received yet. Ask them to tap Enable GPS on the link.", Toast.LENGTH_LONG).show()
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, 8, 0)
             }
         }
 
-        stopTripBtn.setOnClickListener {
-            LiveTripManager.stopTrip(this)
-            liveTripStatusText.text = "No active passenger trip."
-            Toast.makeText(this, "Live trip ended.", Toast.LENGTH_SHORT).show()
-        }
-
-        // 1. Driving Mode
-        val drivingHeader = TextView(this).apply {
-            text = "HANDS-FREE CALLS & MUSIC"
-            textSize = 18f
-            setTextColor(Color.parseColor("#FFC107"))
-            setPadding(0, 40, 0, 10)
-        }
-
-        val drivingSwitch = SwitchMaterial(this).apply {
-            text = "Driving Mode (Auto-Answer + Speaker)"
-            textSize = 17f
+        val corridorBtn = Button(this).apply {
+            text = "🛣️ Route & Seats"
+            setBackgroundColor(Color.parseColor("#0284C7"))
             setTextColor(Color.WHITE)
-            isChecked = prefs.getBoolean("driving_mode", false)
-            setPadding(24, 24, 24, 24)
-            setBackgroundColor(Color.parseColor("#1E1E1E"))
-        }
-
-        val statusText = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.LTGRAY)
-            setPadding(0, 10, 0, 24)
-        }
-
-        fun updateStatus(enabled: Boolean) {
-            statusText.text = if (enabled) {
-                "ACTIVE: Calls answer automatically in 2.5s on loudspeaker."
-            } else {
-                "OFF: Normal phone call behavior."
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(8, 0, 0, 0)
             }
         }
-        updateStatus(drivingSwitch.isChecked)
 
-        drivingSwitch.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean("driving_mode", isChecked).apply()
-            updateStatus(isChecked)
-            if (isChecked) requestAllPermissions()
+        btnRow.addView(profileBtn)
+        btnRow.addView(corridorBtn)
+
+        // ==========================================
+        // ACTIVE TRIP CARD
+        // ==========================================
+        activeRideCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#1E3A8A"))
+            setPadding(28, 28, 28, 28)
+            visibility = View.GONE
+            val params = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            params.setMargins(0, 20, 0, 12)
+            layoutParams = params
         }
 
-        // 2. Folk & Devotional Music
-        val musicSwitch = SwitchMaterial(this).apply {
-            text = "Auto-Play Folk & Bhajan on Bluetooth"
-            textSize = 17f
-            setTextColor(Color.WHITE)
-            isChecked = prefs.getBoolean("auto_bluetooth_music", true)
-            setPadding(24, 24, 24, 24)
-            setBackgroundColor(Color.parseColor("#1E1E1E"))
+        val activeTitle = TextView(this).apply {
+            text = "🚕 ACTIVE RIDE IN PROGRESS"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FACC15"))
+            setPadding(0, 0, 0, 8)
         }
 
-        musicSwitch.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean("auto_bluetooth_music", isChecked).apply()
-        }
-
-        val songCountText = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.parseColor("#A5D6A7"))
-            setPadding(0, 10, 0, 12)
-        }
-
-        val playPauseBtn = Button(this).apply {
-            text = "Play / Pause Folk & Devotional"
-            setBackgroundColor(Color.parseColor("#FFC107"))
-            setTextColor(Color.BLACK)
-        }
-
-        val nextBtn = Button(this).apply {
-            text = "Next Song"
-            setBackgroundColor(Color.parseColor("#2C2C2C"))
-            setTextColor(Color.WHITE)
-        }
-
-        fun refreshSongs() {
-            val songs = AutoMusicManager.loadSongs()
-            songCountText.text = "Folder Music/AutoSathi: ${songs.size} songs ready"
-        }
-
-        playPauseBtn.setOnClickListener {
-            refreshSongs()
-            val playing = AutoMusicManager.togglePlayPause(this)
-            playPauseBtn.text = if (playing) "Pause Music" else "Play Folk & Devotional"
-        }
-
-        nextBtn.setOnClickListener {
-            AutoMusicManager.nextTrack(this)
-            playPauseBtn.text = "Pause Music"
-        }
-
-        // 3. Morning First Trip & Live Status
-        val morningHeader = TextView(this).apply {
-            text = "MORNING FIRST TRIP & STATUS"
-            textSize = 18f
-            setTextColor(Color.parseColor("#FFC107"))
-            setPadding(0, 40, 0, 10)
-        }
-
-        morningStatusText = TextView(this).apply {
+        activeRideDetailsText = TextView(this).apply {
             textSize = 15f
             setTextColor(Color.WHITE)
-            setPadding(24, 20, 24, 20)
-            setBackgroundColor(Color.parseColor("#1E1E1E"))
+            setPadding(0, 0, 0, 16)
         }
 
-        val setMorningBtn = Button(this).apply {
-            text = "Set Morning First Trip Time"
-            setBackgroundColor(Color.parseColor("#29B6F6"))
+        val callPassengerBtn = Button(this).apply {
+            text = "📞 Call Passenger"
+            setBackgroundColor(Color.parseColor("#2563EB"))
+            setTextColor(Color.WHITE)
+        }
+
+        navigateBtn = Button(this).apply {
+            text = "🗺️ Open Pickup/Drop on Map"
+            setBackgroundColor(Color.parseColor("#0EA5E9"))
             setTextColor(Color.BLACK)
         }
 
-        val shareStatusBtn = Button(this).apply {
-            text = "Share Current Moving Location"
-            setBackgroundColor(Color.parseColor("#2C2C2C"))
+        verifyPinBtn = Button(this).apply {
+            text = "🔑 Enter 4-Digit PIN to Start Trip"
+            setBackgroundColor(Color.parseColor("#FACC15"))
+            setTextColor(Color.BLACK)
+        }
+
+        completeRideBtn = Button(this).apply {
+            text = "✅ Complete Trip & Collect Fare"
+            setBackgroundColor(Color.parseColor("#16A34A"))
             setTextColor(Color.WHITE)
+            visibility = View.GONE
         }
 
-        setMorningBtn.setOnClickListener {
-            showMorningTripDialog()
+        activeRideCard.addView(activeTitle)
+        activeRideCard.addView(activeRideDetailsText)
+        activeRideCard.addView(callPassengerBtn)
+        activeRideCard.addView(navigateBtn)
+        activeRideCard.addView(verifyPinBtn)
+        activeRideCard.addView(completeRideBtn)
+
+        // ==========================================
+        // LIVE PASSENGER REQUESTS QUEUE
+        // ==========================================
+        queueHeader = TextView(this).apply {
+            text = "NEARBY PASSENGER REQUESTS"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FACC15"))
+            setPadding(0, 28, 0, 12)
         }
 
-        shareStatusBtn.setOnClickListener {
-            shareCurrentLocationStatus()
-        }
-
-        // 4. Pay Later (Udharo) Ledger
-        val udharoHeader = TextView(this).apply {
-            text = "PAY LATER (UDHARO) LEDGER"
-            textSize = 18f
-            setTextColor(Color.parseColor("#FFC107"))
-            setPadding(0, 40, 0, 14)
-        }
-
-        val addUdharoBtn = Button(this).apply {
-            text = "+ Add Pay Later Passenger (24h Reminder)"
-            setBackgroundColor(Color.parseColor("#FF7043"))
-            setTextColor(Color.WHITE)
-        }
-
-        udharoContainer = LinearLayout(this).apply {
+        requestsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 16, 0, 0)
         }
 
-        addUdharoBtn.setOnClickListener {
-            showAddUdharoDialog()
+        // Refresh UI Helpers
+        fun refreshDashboard() {
+            val dName = prefs.getString("driver_name", "New Driver")
+            val autoNo = prefs.getString("auto_number", "Tap 'Driver & Auto' to set")
+            val route = prefs.getString("active_route", "All Bhimdatta Wards")
+            val seats = prefs.getInt("available_seats", 3)
+            val tripsToday = prefs.getInt("trips_today", 0)
+            val earnedToday = prefs.getInt("earned_today", 0)
+
+            earningsText.text = "Today: Rs. $earnedToday  •  Completed Trips: $tripsToday"
+
+            if (onlineSwitch.isChecked) {
+                onlineSwitch.setBackgroundColor(Color.parseColor("#065F46"))
+                onlineStatusText.text = "🟢 ONLINE • $dName ($autoNo)\nCorridor: $route  |  Empty Seats: $seats"
+            } else {
+                onlineSwitch.setBackgroundColor(Color.parseColor("#334155"))
+                onlineStatusText.text = "⚪ OFFLINE • Turn switch ON to appear on passenger map\nDriver: $dName ($autoNo)"
+            }
         }
 
+        onlineSwitch.setOnCheckedChangeListener { _, isChecked ->
+            val dName = prefs.getString("driver_name", "")
+            val autoNo = prefs.getString("auto_number", "")
+            if (isChecked && (dName.isNullOrEmpty() || autoNo.isNullOrEmpty())) {
+                onlineSwitch.isChecked = false
+                Toast.makeText(this, "Please enter your Name, Phone & Auto Number first!", Toast.LENGTH_LONG).show()
+                showDriverProfileDialog(::refreshDashboard)
+                return@setOnCheckedChangeListener
+            }
+            prefs.edit().putBoolean("driver_online", isChecked).apply()
+            refreshDashboard()
+            if (isChecked) {
+                requestAllPermissions()
+                startDispatchEngine()
+            } else {
+                stopDispatchEngine()
+            }
+        }
+
+        profileBtn.setOnClickListener { showDriverProfileDialog(::refreshDashboard) }
+        corridorBtn.setOnClickListener { showRouteSeatsDialog(::refreshDashboard) }
+
+        callPassengerBtn.setOnClickListener {
+            val phone = activeRide?.optString("passenger_phone") ?: return@setOnClickListener
+            startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone")))
+        }
+
+        navigateBtn.setOnClickListener {
+            val ride = activeRide ?: return@setOnClickListener
+            val lat = if (activeRideStage == "accepted") ride.optDouble("pickup_lat") else ride.optDouble("drop_lat")
+            val lng = if (activeRideStage == "accepted") ride.optDouble("pickup_lng") else ride.optDouble("drop_lng")
+            val label = if (activeRideStage == "accepted") ride.optString("pickup_name") else ride.optString("drop_name")
+            val uri = Uri.parse("geo:$lat,$lng?q=$lat,$lng($label)")
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
+        }
+
+        verifyPinBtn.setOnClickListener {
+            val ride = activeRide ?: return@setOnClickListener
+            showPinDialog(ride)
+        }
+
+        completeRideBtn.setOnClickListener {
+            val ride = activeRide ?: return@setOnClickListener
+            finishActiveRide(ride, ::refreshDashboard)
+        }
+
+        // Assemble Layout
         root.addView(title)
-        root.addView(liveHeader)
-        root.addView(liveTripStatusText)
-        root.addView(startTripBtn)
-        root.addView(viewPassengerMapBtn)
-        root.addView(stopTripBtn)
-        root.addView(drivingHeader)
-        root.addView(drivingSwitch)
-        root.addView(statusText)
-        root.addView(musicSwitch)
-        root.addView(songCountText)
-        root.addView(playPauseBtn)
-        root.addView(nextBtn)
-        root.addView(morningHeader)
-        root.addView(morningStatusText)
-        root.addView(setMorningBtn)
-        root.addView(shareStatusBtn)
-        root.addView(udharoHeader)
-        root.addView(addUdharoBtn)
-        root.addView(udharoContainer)
+        root.addView(subtitle)
+        root.addView(onlineSwitch)
+        root.addView(onlineStatusText)
+        root.addView(earningsText)
+        root.addView(btnRow)
+        root.addView(activeRideCard)
+        root.addView(queueHeader)
+        root.addView(requestsContainer)
 
         scrollView.addView(root)
         setContentView(scrollView)
 
         requestAllPermissions()
-        refreshSongs()
-        updateMorningStatusDisplay()
-        renderUdharoList()
-    }
+        refreshDashboard()
 
-    private fun updateMorningStatusDisplay() {
-        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
-        val time = prefs.getString("morning_trip_time", "Not set")
-        val route = prefs.getString("morning_trip_route", "No route set")
-        morningStatusText.text = "First Trip: $time\nRoute: $route\n(Auto voice alarm rings 20 mins early)"
-    }
-
-    private fun showMorningTripDialog() {
-        val routeInput = EditText(this).apply {
-            hint = "Morning Route / First Stop (e.g., Mahendranagar Buspark)"
+        if (onlineSwitch.isChecked) {
+            startDispatchEngine()
         }
-
-        AlertDialog.Builder(this)
-            .setTitle("Morning First Trip")
-            .setView(routeInput)
-            .setPositiveButton("Pick Exact Time") { _, _ ->
-                val route = routeInput.text.toString().trim().ifEmpty { "First Morning Pickup" }
-                TimePickerDialog(this, { _, hourOfDay, minute ->
-                    val cal = Calendar.getInstance().apply {
-                        set(Calendar.HOUR_OF_DAY, hourOfDay)
-                        set(Calendar.MINUTE, minute)
-                        set(Calendar.SECOND, 0)
-                    }
-                    val formattedTime = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(cal.time)
-                    val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
-                    prefs.edit()
-                        .putString("morning_trip_time", formattedTime)
-                        .putString("morning_trip_route", route)
-                        .apply()
-
-                    val alarmCal = (cal.clone() as Calendar).apply {
-                        add(Calendar.MINUTE, -20)
-                        if (before(Calendar.getInstance())) {
-                            add(Calendar.DAY_OF_YEAR, 1)
-                        }
-                    }
-
-                    val intent = Intent(this, MorningAlarmReceiver::class.java).apply {
-                        putExtra("route", route)
-                        putExtra("trip_time", formattedTime)
-                    }
-                    val pendingIntent = PendingIntent.getBroadcast(
-                        this, 777, intent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                    alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP,
-                        alarmCal.timeInMillis,
-                        pendingIntent
-                    )
-
-                    updateMorningStatusDisplay()
-                    Toast.makeText(this, "Morning alarm set 20 mins before $formattedTime", Toast.LENGTH_LONG).show()
-                }, 6, 30, false).show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
+    // ==========================================
+    // MULTI-DRIVER GPS & BOOKING QUEUE ENGINE
+    // ==========================================
     @SuppressLint("MissingPermission")
-    private fun shareCurrentLocationStatus() {
-        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
-        val route = prefs.getString("morning_trip_route", "your pickup point")
-        val locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val loc = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+    private fun startDispatchEngine() {
+        stopDispatchEngine()
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
 
-        val mapLink = if (loc != null) {
-            "https://www.openstreetmap.org" + "/?mlat=${loc.latitude}&mlon=${loc.longitude}#map=17/${loc.latitude}/${loc.longitude}"
-        } else {
-            "GPS starting up..."
-        }
-
-        val message = "Auto Sathi Update: I am on time and moving toward $route. Live location: $mapLink"
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, message)
-        }
-        startActivity(Intent.createChooser(shareIntent, "Share Auto Location"))
-    }
-
-    private fun showAddUdharoDialog() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 8)
-        }
-
-        val nameInput = EditText(this).apply {
-            hint = "Passenger Name (e.g., Ramesh)"
-        }
-        val amountInput = EditText(this).apply {
-            hint = "Amount in Rs. (e.g., 150)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-
-        layout.addView(nameInput)
-        layout.addView(amountInput)
-
-        AlertDialog.Builder(this)
-            .setTitle("Save Pay Later (Udharo)")
-            .setView(layout)
-            .setPositiveButton("Save & Remind in 24h") { _, _ ->
-                val name = nameInput.text.toString().trim()
-                val amount = amountInput.text.toString().trim()
-                if (name.isNotEmpty() && amount.isNotEmpty()) {
-                    saveUdharoEntry(name, amount)
-                } else {
-                    Toast.makeText(this, "Enter both name and amount", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun saveUdharoEntry(name: String, amount: String) {
-        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
-        val array = JSONArray(prefs.getString("udharo_list", "[]"))
-        val id = UUID.randomUUID().toString()
-        val timeStr = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date())
-
-        val obj = JSONObject().apply {
-            put("id", id)
-            put("name", name)
-            put("amount", amount)
-            put("time", timeStr)
-            put("paid", false)
-        }
-        array.put(obj)
-        prefs.edit().putString("udharo_list", array.toString()).apply()
-
-        val data = Data.Builder()
-            .putString("entry_id", id)
-            .putString("name", name)
-            .putString("amount", amount)
-            .build()
-
-        val reminderWork = OneTimeWorkRequestBuilder<UdharoReminderWorker>()
-            .setInitialDelay(24, TimeUnit.HOURS)
-            .setInputData(data)
-            .build()
-
-        WorkManager.getInstance(this).enqueue(reminderWork)
-        Toast.makeText(this, "Saved! Reminder set for 24 hours.", Toast.LENGTH_SHORT).show()
-        renderUdharoList()
-    }
-
-    private fun renderUdharoList() {
-        udharoContainer.removeAllViews()
-        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
-        val array = JSONArray(prefs.getString("udharo_list", "[]"))
-        var unpaidCount = 0
-
-        for (i in array.length() - 1 downTo 0) {
-            val obj = array.getJSONObject(i)
-            if (obj.optBoolean("paid", false)) continue
-            unpaidCount++
-
-            val entryId = obj.optString("id")
-            val name = obj.optString("name")
-            val amount = obj.optString("amount")
-            val time = obj.optString("time")
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setBackgroundColor(Color.parseColor("#1E1E1E"))
-                setPadding(24, 20, 24, 20)
-                val params = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                params.setMargins(0, 0, 0, 14)
-                layoutParams = params
-            }
-
-            val info = TextView(this).apply {
-                text = "$name — Rs. $amount\nSaved: $time"
-                setTextColor(Color.WHITE)
-                textSize = 15f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val paidBtn = Button(this).apply {
-                text = "Paid ✅"
-                setBackgroundColor(Color.parseColor("#4CAF50"))
-                setTextColor(Color.WHITE)
-      
-                setOnClickListener {
-                    markUdharoPaid(entryId)
-                }
-            }
-
-            card.addView(info)
-            card.addView(paidBtn)
-            udharoContainer.addView(card)
-        }
-
-        if (unpaidCount == 0) {
-            val empty = TextView(this).apply {
-                text = "No pending Pay Later entries."
-                setTextColor(Color.GRAY)
-                textSize = 14f
-            }
-            udharoContainer.addView(empty)
-        }
-    }
-
-    private fun markUdharoPaid(entryId: String) {
-        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
-        val array = JSONArray(prefs.getString("udharo_list", "[]"))
-        for (i in 0 until array.length()) {
-            val obj = array.getJSONObject(i)
-            if (obj.optString("id") == entryId) {
-                obj.put("paid", true)
-                break
-            }
-        }
-        prefs.edit().putString("udharo_list", array.toString()).apply()
-        renderUdharoList()
-    }
-
-    private fun requestAllPermissions() {
-        val missing = getRequiredPermissions().filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
-        }
-    }
-        object LiveTripManager {
-    private const val SUPABASE_URL = "https://bdsclttylcwwwkngqtnm.supabase.co"
-    private const val SUPABASE_KEY = "sb_publishable_BDbFBAYljPLmgfGE8wTOdQ_dkA3jVsE"
-    private val client = okhttp3.OkHttpClient()
-
-    var activeTripId: String? = null
-        private set
-
-    private var locationListener: android.location.LocationListener? = null
-    private val pollHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private var pollRunnable: Runnable? = null
-
-    @SuppressLint("MissingPermission")
-    fun startTrip(
-        context: Context,
-        tripId: String,
-        onPassengerUpdate: (lat: Double?, lng: Double?, isReady: Boolean) -> Unit
-    ) {
-        stopTrip(context)
-        activeTripId = tripId
-
-        val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
-        locationListener = object : android.location.LocationListener {
+        gpsListener = object : LocationListener {
             override fun onLocationChanged(location: android.location.Location) {
-                pushDriverLocation(tripId, location.latitude, location.longitude)
+                syncDriverToSupabase(location.latitude, location.longitude, true)
             }
         }
 
         try {
-            locationManager.requestLocationUpdates(
-                android.location.LocationManager.GPS_PROVIDER,
-                4000L,
-                5f,
-                locationListener!!
-            )
-            val lastKnown = locationManager.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
-                ?: locationManager.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
-            if (lastKnown != null) {
-                pushDriverLocation(tripId, lastKnown.latitude, lastKnown.longitude)
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 4000L, 5f, gpsListener!!)
+            val last = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            syncDriverToSupabase(last?.latitude ?: 28.9635, last?.longitude ?: 80.1778, true)
+        } catch (_: Exception) {
+            syncDriverToSupabase(28.9635, 80.1778, true)
         }
 
         pollRunnable = object : Runnable {
             override fun run() {
-                if (activeTripId == tripId) {
-                    fetchPassengerLocation(tripId, onPassengerUpdate)
-                    pollHandler.postDelayed(this, 5000L)
+                if (activeRide == null) {
+                    refreshRideQueue()
                 }
+                mainHandler.postDelayed(this, 4000L)
             }
         }
-        pollHandler.post(pollRunnable!!)
+        mainHandler.post(pollRunnable!!)
     }
 
-    fun stopTrip(context: Context) {
-        activeTripId = null
-        pollRunnable?.let { pollHandler.removeCallbacks(it) }
-        locationListener?.let {
-            val lm = context.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+    private fun stopDispatchEngine() {
+        pollRunnable?.let { mainHandler.removeCallbacks(it) }
+        gpsListener?.let {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
             lm.removeUpdates(it)
         }
-        locationListener = null
+        requestsContainer.removeAllViews()
+        syncDriverToSupabase(28.9635, 80.1778, false)
     }
 
-    private fun pushDriverLocation(tripId: String, lat: Double, lng: Double) {
-        kotlin.concurrent.thread {
-            try {
-                val json = JSONObject().apply {
-                    put("trip_id", tripId)
-                    put("driver_lat", lat)
-                    put("driver_lng", lng)
-                }
-                val mediaType = okhttp3.MediaType.Companion.run { "application/json".toMediaType() }
-                val body = okhttp3.RequestBody.Companion.run { json.toString().toRequestBody(mediaType) }
-                val request = okhttp3.Request.Builder()
-                    .url("$SUPABASE_URL/rest/v1/live_trips?on_conflict=trip_id")
-                    .addHeader("apikey", SUPABASE_KEY)
-                    .addHeader("Authorization", "Bearer $SUPABASE_KEY")
-                    .addHeader("Content-Type", "application/json")
-                    .addHeader("Prefer", "resolution=merge-duplicates")
-                    .post(body)
-                    .build()
-                client.newCall(request).execute().close()
-            } catch (e: Exception) {
-                e.printStackTrace()
+    private fun syncDriverToSupabase(lat: Double, lng: Double, isOnline: Boolean) {
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val driverId = prefs.getString("supabase_driver_id", null)
+        val name = prefs.getString("driver_name", "Auto Sathi Driver") ?: "Auto Sathi Driver"
+        val phone = prefs.getString("driver_phone", "9800000000") ?: "9800000000"
+        val autoNo = prefs.getString("auto_number", "सु.प.प्र. ०१-००१ ह") ?: "सु.प.प्र. ०१-००१ ह"
+        val seats = prefs.getInt("available_seats", 3)
+        val route = prefs.getString("active_route", "All Bhimdatta Wards") ?: "All Bhimdatta Wards"
+
+        DispatchApi.syncDriver(driverId, name, phone, autoNo, lat, lng, isOnline, seats, route) { newId ->
+            if (newId != null && driverId == null) {
+                prefs.edit().putString("supabase_driver_id", newId).apply()
             }
         }
     }
 
-    private fun fetchPassengerLocation(
-        tripId: String,
-        onPassengerUpdate: (lat: Double?, lng: Double?, isReady: Boolean) -> Unit
-    ) {
-        kotlin.concurrent.thread {
-            try {
-                val request = okhttp3.Request.Builder()
-                    .url("$SUPABASE_URL/rest/v1/live_trips?trip_id=eq.$tripId&select=passenger_lat,passenger_lng,passenger_ready")
-                    .addHeader("apikey", SUPABASE_KEY)
-                    .addHeader("Authorization", "Bearer $SUPABASE_KEY")
-                    .get()
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    val raw = response.body?.string() ?: return@use
-                    val arr = JSONArray(raw)
-                    if (arr.length() > 0) {
-                        val row = arr.getJSONObject(0)
-                        val pLat = if (row.isNull("passenger_lat")) null else row.getDouble("passenger_lat")
-                        val pLng = if (row.isNull("passenger_lng")) null else row.getDouble("passenger_lng")
-                        val ready = row.optBoolean("passenger_ready", false)
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            onPassengerUpdate(pLat, pLng, ready)
-                        }
+    private fun refreshRideQueue() {
+        DispatchApi.fetchAllSearchingRides { ridesArray ->
+            mainHandler.post {
+                requestsContainer.removeAllViews()
+
+                if (ridesArray.length() == 0) {
+                    val empty = TextView(this).apply {
+                        text = "Searching for passengers in Mahendranagar & Brahmadev..."
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        textSize = 14f
+                        setPadding(16, 16, 16, 16)
                     }
+                    requestsContainer.addView(empty)
+                    return@post
                 }
-            } catch (e: Exception) {
-                e.printStackTrace()
+
+                // Voice announce newest ride once
+                val newest = ridesArray.getJSONObject(0)
+                val newestId = newest.getString("id")
+                if (lastAnnouncedRideId != newestId) {
+                    lastAnnouncedRideId = newestId
+                    val p = newest.getString("pickup_name")
+                    val d = newest.getString("drop_name")
+                    val f = newest.getInt("fare")
+                    tts?.speak("Naya booking! $p dekhi $d samma. Bhada $f rupaiya.", TextToSpeech.QUEUE_FLUSH, null, "ride_alert")
+                }
+
+                for (i in 0 until ridesArray.length()) {
+                    val ride = ridesArray.getJSONObject(i)
+                    requestsContainer.addView(createRideRequestCard(ride))
+                }
             }
         }
     }
-}
-}
+
+    private fun createRideRequestCard(ride: JSONObject): LinearLayout {
+        val pickup = ride.getString("pickup_name")
+        val drop = ride.getString("drop_name")
+        val fare = ride.getInt("fare")
+        val type = ride.optString("ride_type", "reserve").uppercase()
+        val seats = ride.optInt("seats_requested", 1)
+        val passengerName = ride.getString("passenger_name")
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(24, 24, 24, 24)
+            val params = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            params.setMargins(0, 0, 0, 16)
+            layoutParams = params
+        }
+
+        val topTag = TextView(this).apply {
+            text = if (type == "RESERVE") "🛺 FULL AUTO RESERVE • Rs. $fare" else "👥 SEAT SHARE ($seats Seat) • Rs. $fare"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FACC15"))
+        }
+
+        val routeInfo = TextView(this).apply {
+            text = "Pickup: $pickup\nDrop: $drop\nPassenger: $passengerName"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(0, 10, 0, 14)
+        }
+
+        val acceptBtn = Button(this).apply {
+            text = "✅ ACCEPT THIS RIDE (Rs. $fare)"
+            setBackgroundColor(Color.parseColor("#16A34A"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { acceptBooking(ride) }
+        }
+
+        card.addView(topTag)
+        card.addView(routeInfo)
+        card.addView(acceptBtn)
+        return card
+    }
+
+    private fun acceptBooking(ride: JSONObject) {
+        val prefs = getSharedPreferences("auto_sathi_prefs", Context.MODE_PRIVATE)
+        val driverId = prefs.getString("supabase_driver_id", null)
+        if (driverId == null) {
+            Toast.makeText(this, "Syncing driver ID... tap Accept again in 2 seconds.", Toast.LENGTH_SHORT).show()
+            syncDriverToSupabase(28.9635, 80.1778, true)
+            return
+        }
+
+        val rideId = ride.getString("id")
+        // Atomic claim: only succeeds if status is still 'searching'
+        DispatchApi.claimRideIfAvailable(rideId, driverId) { claimed ->
+            mainHandler.post {
+                if (claimed) {
+                    activeRide = ride
+                    activeRideStage = "accepted"
+                    requestsContainer.removeAllViews()
+                    queueHeader.visibility = View.GONE
+                    renderActiveRideCard()
+                    Toast.makeText(this, "Ride Assigned to You!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Too late! Another driver already accepted this ride.", Toast.LENGTH_LONG).show()
+                    refreshRideQueue()
+                }
+            }
+        }
+    }
+
+    private fun renderActiveRideCard() {
+        val ride = activeRide ?: return
+        val pName = ride.getString("passenger_name")
+        val pPhone = ride.getString("passenger_phone")
+        val pickup = ride.getString("pickup_name")
+        val drop = ride.getString("drop_name")
+        val fare = ride.getInt("fare")
+
+        activeRideCard.visibility = View.VISIBLE
+        activeRideDetailsText.text =
+            "Passenger: $pName ($pPhone)\nPickup: $pickup\nDrop: $d
